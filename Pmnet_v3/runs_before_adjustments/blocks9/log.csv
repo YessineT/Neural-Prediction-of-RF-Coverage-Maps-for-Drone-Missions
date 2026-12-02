@@ -1,0 +1,2 @@
+epoch,train_loss,train_rmse_db_approx,val_rmse_db,val_mae_db,lr,seconds,val_rmse_clip_db
+1,0.012116,16.51,9.834,7.352,1.00e-04,4063,9.834
