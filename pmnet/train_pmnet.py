@@ -22,6 +22,8 @@ Examples:
     python train_pmnet.py --pmnet-dir ./models --epochs 30 --augment --out runs/v3
     python train_pmnet.py --pmnet-dir ./models --epochs 20 --augment --floor-clip -120 --out runs/clip120
     python train_pmnet.py --pmnet-dir ./models --epochs 20 --augment --loss huber --huber-delta 10 --out runs/huber
+    python train_pmnet.py --pmnet-dir ./models --epochs 20 --augment --loss l1 --out runs/l1
+    python train_pmnet.py --pmnet-dir ./models --epochs 20 --augment --loss huber --huber-delta 10 --edge-weight 1.0 --out runs/huber_edge
     python train_pmnet.py --pmnet-dir ./models --eval-only runs/v3/best.pt --floor-clip -120   # clipped error of any model
     python train_pmnet.py --pmnet-dir ./models --bench 20 --amp               # speed and memory check, no training
     python train_pmnet.py --pmnet-dir ./models --eval-only runs/v3/best.pt
@@ -130,19 +132,24 @@ def load_pmnet_module(pmnet_dir, variant):
     return mod
 
 
-def build_model(pmnet_dir, variant, in_channels, bn_momentum, n_blocks=(3, 3, 27, 3)):
+def build_model(pmnet_dir, variant, in_channels, bn_momentum, n_blocks=(3, 3, 27, 3), width=None):
+    if width is not None or not pmnet_dir:
+        from pmnet_slim import PMNetSlim
+        return PMNetSlim(
+            n_blocks=list(n_blocks),
+            atrous_rates=[6, 12, 18],
+            multi_grids=[1, 2, 4],
+            output_stride=8 if variant == "v3" else 16,
+            in_channels=in_channels,
+            width=1.0 if width is None else width,
+            bn_momentum=bn_momentum,
+        )
     mod = load_pmnet_module(pmnet_dir, variant)
     model = mod.PMNet(n_blocks=list(n_blocks), atrous_rates=[6, 12, 18], multi_grids=[1, 2, 4],
-                      output_stride=8 if variant == "v3" else 16)       # exactly as train.py of PMNet
-    # PMNet has 2 input channels (map, transmitter). Replace the two layers that depend on that number:
-    #   - first convolution of the encoder
-    #   - first convolution of the last decoder block, which also receives the raw input image
-    # (the max pooling of the stem has kernel 2 and is not touched)
+                      output_stride=8 if variant == "v3" else 16)
     old = model.layer1.conv1.conv
     model.layer1.conv1.conv = nn.Conv2d(in_channels, old.out_channels, kernel_size=7, stride=2, padding=3, bias=False)
     model.conv_up00[0] = nn.Conv2d(128 + in_channels, 64, kernel_size=3, padding=1)
-    # PMNet uses a batch norm momentum of 0.001 (running statistics move very slowly); with short runs the statistics
-    # used at evaluation would lag behind, so the default here is the usual 0.1
     for m in model.modules():
         if isinstance(m, nn.modules.batchnorm._BatchNorm):
             m.momentum = bn_momentum
@@ -186,12 +193,42 @@ def masked_huber(pred, target, valid, delta):
     return (loss * v).sum() / v.sum().clamp(min=1)
 
 
+def masked_l1(pred, target, valid):
+    """Mean absolute error on valid cells: every mistake counts by its size."""
+    v = valid.float()
+    return ((pred - target).abs() * v).sum() / v.sum().clamp(min=1)
+
+
+def masked_edge_loss(pred, target, valid):
+    """Edge (gradient) loss: compares how the value changes from one cell to the next one, horizontally and vertically,
+    between prediction and target (mean SQUARED difference: an edge that is roughly right gets partial credit, which a
+    plain absolute difference does not give). It is large when the prediction is blurrier or sharper than the target.
+    Only pairs of neighbouring cells that are both valid count, so building walls are not edges."""
+    total = 0.0
+    for dim in (1, 2):                       # tensors are (batch, height, width): differences along y and along x
+        n = pred.shape[dim]
+        p0, p1 = pred.narrow(dim, 0, n - 1), pred.narrow(dim, 1, n - 1)
+        t0, t1 = target.narrow(dim, 0, n - 1), target.narrow(dim, 1, n - 1)
+        v = (valid.narrow(dim, 0, n - 1) & valid.narrow(dim, 1, n - 1)).float()
+        total = total + ((((p1 - p0) - (t1 - t0)) ** 2) * v).sum() / v.sum().clamp(min=1)
+    return total
+
+
 def make_loss(args):
-    """Training loss: mse (default) or huber with --huber-delta given in dB (1 unit of the 0..1 scale = 150 dB)."""
+    """Training loss = base loss (--loss mse | huber | l1) + --edge-weight times the edge loss (off when 0).
+    All on the 0..1 scale (1 unit = 150 dB), computed on valid cells only. --huber-delta is given in dB."""
     if args.loss == "huber":
         delta = args.huber_delta / RANGE_DB
-        return lambda pred, target, valid: masked_huber(pred, target, valid, delta)
-    return masked_mse
+
+        def base(pred, target, valid):
+            return masked_huber(pred, target, valid, delta)
+    elif args.loss == "l1":
+        base = masked_l1
+    else:
+        base = masked_mse
+    if args.edge_weight > 0:
+        return lambda pred, target, valid: base(pred, target, valid) + args.edge_weight * masked_edge_loss(pred, target, valid)
+    return base
 
 
 def clip_target(y, args):
@@ -361,7 +398,8 @@ def main():
                                                "(default: download them from Hugging Face)")
     ap.add_argument("--hf-repo", default=HF_REPO, help="Hugging Face dataset repository")
     ap.add_argument("--cache-dir", default="", help="where Hugging Face files are cached (default: the usual cache)")
-    ap.add_argument("--pmnet-dir", required=True, help="folder of the PMNet clone that contains pmnet_v3.py")
+    ap.add_argument("--pmnet-dir", default="", help="folder of the PMNet clone (not needed when using pmnet_slim.py)")
+    ap.add_argument("--width", type=float, default=None, help="channel width multiplier via PMNetSlim (e.g. 0.5)")
     ap.add_argument("--variant", choices=["v1", "v3"], default="v3", help="v3: output stride 8, v1: output stride 16")
     ap.add_argument("--out", default="runs/pmnet")
     ap.add_argument("--epochs", type=int, default=30)
@@ -378,7 +416,9 @@ def main():
     ap.add_argument("--floor-clip", type=float, default=None,
                     help="raise the floor of the TRAINING target to this value in dB (for example -120): cells below it count "
                          "as this value. Evaluation then also reports the error with prediction and truth clipped there.")
-    ap.add_argument("--loss", choices=["mse", "huber"], default="mse", help="training loss")
+    ap.add_argument("--loss", choices=["mse", "huber", "l1"], default="mse", help="training loss")
+    ap.add_argument("--edge-weight", type=float, default=0.0,
+                    help="weight of the edge (gradient) loss added to the chosen loss; 0 = off. A first value to try: 1.0")
     ap.add_argument("--huber-delta", type=float, default=10.0,
                     help="dB: errors below this are squared like MSE, larger errors only count linearly (--loss huber)")
     ap.add_argument("--max-train-maps", type=int, default=0, help="use only this many training maps (0 = all)")
@@ -414,7 +454,7 @@ def main():
     in_ch = len(probe.channels)
     global CHANNELS_LAST
     CHANNELS_LAST = args.channels_last
-    model = build_model(args.pmnet_dir, args.variant, in_ch, args.bn_momentum, args.n_blocks).to(device)
+    model = build_model(args.pmnet_dir, args.variant, in_ch, args.bn_momentum, args.n_blocks, args.width).to(device)
     if args.channels_last:
         model = model.to(memory_format=torch.channels_last)
     n_par = sum(p.numel() for p in model.parameters())
@@ -472,7 +512,7 @@ def main():
         for epoch in range(start_epoch, args.epochs + 1):
             t0 = time.time()
             model.train()
-            tot, tot_mse, cnt = 0.0, 0.0, 0
+            tot, tot_mse, tot_edge, cnt = 0.0, 0.0, 0.0, 0
             n_steps = min(len(train_loader), args.steps_per_epoch) if args.steps_per_epoch else len(train_loader)
             for step, batch in enumerate(train_loader, 1):
                 x, y, v = to_device(batch, device)
@@ -487,6 +527,8 @@ def main():
                 opt.step()
                 tot += loss.item()
                 tot_mse += masked_mse(pred.detach().float().squeeze(1), y, v).item()    # plain MSE, only for the log
+                if args.edge_weight > 0:
+                    tot_edge += masked_edge_loss(pred.detach().float().squeeze(1), y, v).item()
                 cnt += 1
                 if step == 1 or step % args.log_every == 0:
                     per = (time.time() - t0) / step
@@ -504,7 +546,8 @@ def main():
                         f"{s['mae_db']:.3f}", f"{opt.param_groups[0]['lr']:.2e}", f"{time.time() - t0:.0f}", f"{sel:.3f}"])
             log.flush()
             clip_txt = f" (floor raised: {s['rmse_clip_db']:.2f} dB)" if "rmse_clip_db" in s else ""
-            print(f"epoch {epoch:3d}/{args.epochs}  train loss {train_loss:.6f} (train error ~{train_rmse:.2f} dB)  "
+            edge_txt = f", edge term {tot_edge / max(cnt, 1):.5f} x weight {args.edge_weight:g}" if args.edge_weight > 0 else ""
+            print(f"epoch {epoch:3d}/{args.epochs}  train loss {train_loss:.6f}{edge_txt} (train error ~{train_rmse:.2f} dB)  "
                   f"val RMSE {s['rmse_db']:.2f} dB{clip_txt}  MAE {s['mae_db']:.2f} dB  {time.time() - t0:.0f} s")
             improved = sel < best
             best = min(best, sel)
