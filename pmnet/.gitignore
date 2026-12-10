@@ -1,0 +1,4 @@
+runs/
+runs_quicktest/
+figures/
+*.pt

@@ -1,240 +1,198 @@
-from __future__ import print_function, division
-import os
-import time
-#from tkinter import W
-import warnings
-warnings.filterwarnings("ignore")
+"""
+Train and evaluate PMNet. Every setting comes from configs.py; the command line only picks experiments and seeds.
 
-import pandas as pd
-import numpy as np
+    python train.py --list                                   # experiments and groups defined in configs.py
+    python train.py --group final --seeds 0 1 2              # the three model sizes, 60 epochs, three seeds
+    python train.py --exp pmnet_medium --seeds 0             # one experiment
+    python train.py --exp pm_mse_los --set epochs=5 lr=3e-4  # override any setting of configs.BASE_CFG
+    python train.py --exp pmnet_small --quick-test           # 2 epochs on 64 maps: checks that everything runs
+    python train.py --eval-only runs/pmnet_small_s0          # evaluate the best.pt of a finished run again
+    python train.py --summary runs                           # results/summary.csv: mean and std over the seeds
 
-# torch
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader, random_split
-from torch.utils.tensorboard import SummaryWriter
-from torchsummary import summary
-torch.set_default_dtype(torch.float32)
-torch.set_default_tensor_type('torch.cuda.FloatTensor')
-torch.backends.cudnn.enabled
-
-from tqdm import tqdm
-from datetime import datetime
-import sys
-#import pytorch_model_summary
-from torchsummary import summary as summary_
-
+Each run writes <runs_dir>/<experiment>_s<seed>/: config.json, history.json, last.pt, best.pt and results.json
+(validation, test and out-of-distribution metrics). A run whose results.json exists is skipped; an interrupted run
+resumes from last.pt when the same command is started again.
+"""
 import argparse
-import importlib
-from utils import L1_loss, MSE, RMSE
+import ast
+import json
+from pathlib import Path
 
-import cv2
-import matplotlib.pyplot as plt
+import numpy as np
+import torch
+
+from configs import BASE_CFG, EXPERIMENTS, GROUPS, MODEL_SIZES, QUICK_TEST, make_cfg
+from data import load_split
+from engine import DEVICE, evaluate, group_rmse, model_predictor, prediction_time_ms, seed_everything, summarize, train
+from model import build_model, count_parameters
+
+EVAL_SPLITS = ("val", "test", "ood")
 
 
-# RESULT_FOLDER = '/content/drive/MyDrive/Colab Notebooks/Joohan/PMNet_Extension_Result'
-RESULT_FOLDER = 'C:/Users/ABMAN23_ML/Desktop/Joohan/PMNet_Extension_Result'
-TENSORBOARD_PREFIX = f'{RESULT_FOLDER}/tensorboard'
+def parse_set(items):
+    """["epochs=5", "lr=3e-4", "in_channels=('height','los')"] -> dict (values read as Python literals)."""
+    out = {}
+    for item in items:
+        key, _, value = item.partition("=")
+        if key not in BASE_CFG and key != "size":
+            raise SystemExit(f"--set {key}: not a setting of configs.BASE_CFG")
+        try:
+            out[key] = ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            out[key] = value                                     # plain strings: loss=combo
+    return out
 
 
-def train(model, train_loader, test_loader, optimizer, scheduler, writer, cfg=None):
-    best_loss = 1e10
-    best_val = 100
-    count = 0
+def load_run_cfg(run_dir):
+    """Settings of a run folder. Also reads the config.json of the earlier runs ({"cfg": ..., "model_kwargs": ...})."""
+    saved = json.loads((run_dir / "config.json").read_text())
+    if "cfg" in saved:
+        mk = saved["model_kwargs"]
+        saved = {**saved["cfg"], "variant": mk["variant"], "n_blocks": mk["n_blocks"], "width": mk["width"]}
+    cfg = {**BASE_CFG, **saved}
+    if cfg.get("select_metric") is None:
+        cfg["select_metric"] = "rmse_db" if cfg["floor_method"] == "none" else "rmse_link_db"
+    return cfg
 
-    # looping over given number of epochs
-    for epoch in range(cfg.num_epochs):
-        tic = time.time()
 
-        model.train()
+class Splits:
+    """Loads each split once and keeps it for the following runs."""
 
-        for inputs, targets in tqdm(train_loader):
-            count += 1
+    def __init__(self):
+        self.cache = {}
 
-            inputs = inputs.cuda()
-            targets = targets.cuda()
+    def get(self, name, cfg):
+        key = (name, cfg.get("data_dir"), cfg["repo_id"], cfg.get("revision"),
+               cfg["max_train_maps"] if name == "train" else None)
+        if key not in self.cache:
+            self.cache[key] = load_split(name, cfg, max_maps=key[-1])
+            print(self.cache[key])
+        return self.cache[key]
 
-            optimizer.zero_grad()
-            preds = model(inputs)
-            loss = MSE(preds, targets)
 
-            loss.backward()
-            optimizer.step()
-
-            # tensorboard logging
-            writer.add_scalar('Train/Loss', loss.item(), count)
-
-            if count % 100 == 0:
-                print(f'Epoch:{epoch}, Step:{count}, Loss:{loss.item():.6f}, BestVal:{best_val:.6f}, Time:{time.time()-tic}')
-            tic = time.time()
-
-        print(f"lr: {optimizer.param_groups[0]['lr']} at epoch {epoch}")
-        scheduler.step()
-        if epoch%cfg.val_freq==0:
-          val_loss, best_val = eval_model(model, test_loader, error='MSE', best_val=best_val, cfg=cfg)
-          writer.add_scalar('Val/Loss', val_loss, count)
-
-    return best_val
-
-def eval_model(model, test_loader, error="MSE", best_val=100, cfg=None):
-
-    # Set model to evaluate mode
+def evaluate_run(model, cfg, run_dir, splits, history):
+    """Evaluate best.pt on val, test and ood, print the main numbers and write results.json."""
+    ck = torch.load(run_dir / "best.pt", map_location=DEVICE, weights_only=False)
+    model.load_state_dict(ck["model"])
     model.eval()
+    predict = model_predictor(model, cfg)
+    summary, groups = {}, {}
+    for split in EVAL_SPLITS:
+        data = splits.get(split, cfg)
+        res = evaluate(predict, data, cfg)
+        summary[split], groups[split] = summarize(res, cfg), group_rmse(res, cfg)
+        s = summary[split]
+        print(f"  {split:5s} RMSE {s['rmse_db']:.3f} dB  MAE {s['mae_db']:.3f}  link RMSE {s['rmse_link_db']:.3f}  "
+              f"edge RMSE {s['edge_rmse_db']:.3f}  cov err@-110 {100 * s['cov_err@-110']:.2f}%  "
+              f"false links {100 * s['no_signal_false_link']:.2f}%")
+        print("        by altitude: " + ", ".join(f"{k}: {v:.2f}" for k, v in groups[split]["altitude"].items())
+              + "   by family: " + ", ".join(f"{k}: {v:.2f}" for k, v in groups[split]["family"].items()))
+    times = [h["time_s"] for h in history]
+    result = dict(name=run_dir.name, experiment=cfg.get("experiment"), size=cfg.get("size"), loss=cfg["loss"],
+                  floor_method=cfg["floor_method"], in_channels=cfg["in_channels"],
+                  parameters=count_parameters(model), best_epoch=ck["epoch"],
+                  train_time_min=sum(times) / 60 if times else None,
+                  epoch_time_s=float(np.median(times)) if times else None,
+                  ms_per_map=prediction_time_ms(predict, splits.get("test", cfg)),
+                  summary=summary, groups=groups, history=history, cfg=cfg)
+    (run_dir / "results.json").write_text(json.dumps(result, indent=2, default=lambda o: o.item()
+                                                     if hasattr(o, "item") else list(o)))
+    print(f"results written to {run_dir / 'results.json'}")
+    return result
 
-    n_samples = 0
-    avg_loss = 0
 
-    # check dataset type
-    pred_cnt=1 # start from 1
-    for inputs, targets in tqdm(test_loader):
-        inputs = inputs.cuda()
-        targets = targets.cuda()
+def write_summary(runs_dirs, out_csv):
+    """One row per experiment: number of seeds, parameters, mean and std over the seeds of the RMSE / MAE (dB)."""
+    import csv
+    import re
+    by_exp = {}
+    for runs_dir in runs_dirs:
+        for f in sorted(Path(runs_dir).glob("*/results.json")):
+            r = json.loads(f.read_text())
+            if "summary" not in r:
+                continue
+            seed_run = re.match(r"(.+)_s(\d+)$", f.parent.name)
+            exp, seed = (seed_run.group(1), seed_run.group(2)) if seed_run else (f.parent.name, "0")
+            by_exp.setdefault(exp, {})[seed] = r                     # the same run found twice counts once
+    rows = []
+    for exp, seeds in by_exp.items():
+        rs = list(seeds.values())
+        row = dict(experiment=exp, seeds=len(rs), parameters=rs[0]["parameters"], epochs=rs[0]["cfg"]["epochs"])
+        for split in EVAL_SPLITS:
+            for metric in ("rmse_db", "mae_db"):
+                v = np.array([r["summary"][split][metric] for r in rs])
+                row[f"{split}_{metric}"] = round(float(v.mean()), 3)
+                row[f"{split}_{metric}_std"] = round(float(v.std()), 3) if len(v) > 1 else ""
+        rows.append(row)
+    rows.sort(key=lambda r: r["test_rmse_db"])
+    Path(out_csv).parent.mkdir(parents=True, exist_ok=True)
+    with open(out_csv, "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        wr.writeheader()
+        wr.writerows(rows)
+    for r in rows:
+        print(f"{r['experiment']:30s} seeds {r['seeds']}  test RMSE {r['test_rmse_db']:.3f} dB  "
+              f"ood RMSE {r['ood_rmse_db']:.3f} dB")
+    print(f"written to {out_csv}")
 
 
-        with torch.set_grad_enabled(False):
-            if error == "MSE":
-                criterion = MSE
-            elif error == "RMSE":
-                criterion = RMSE
-            elif error == "L1_loss":
-                criterion = L1_loss
+def run(cfg, run_dir, splits):
+    if (run_dir / "results.json").exists():
+        print(f"skip {run_dir} (results.json exists)")
+        return
+    run_dir.mkdir(parents=True, exist_ok=True)
+    seed_everything(cfg["seed"])                                   # same initial weights for every run with this seed
+    model = build_model(cfg).to(DEVICE)
+    print(f"=== {run_dir.name}: PMNet {cfg['variant']} width {cfg['width']}, {count_parameters(model) / 1e6:.2f} M "
+          f"parameters, channels {cfg['in_channels']}, loss {cfg['loss']}, no-signal cells: {cfg['floor_method']}, "
+          f"{cfg['epochs']} epochs, seed {cfg['seed']}")
+    history = train(model, splits.get("train", cfg), splits.get("val", cfg), cfg, run_dir)
+    evaluate_run(model, cfg, run_dir, splits, history)
 
-            preds = model(inputs)
-            preds = torch.clip(preds, 0, 1)
 
-            loss = criterion(preds, targets)
-            # NMSE
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--exp", nargs="+", default=[], help="experiments of configs.EXPERIMENTS")
+    ap.add_argument("--group", nargs="+", default=[], help="groups of configs.GROUPS")
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0])
+    ap.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE", help="override settings of configs.BASE_CFG")
+    ap.add_argument("--data-dir", default=None, help="folder with <split>.npz (default: download from Hugging Face)")
+    ap.add_argument("--quick-test", action="store_true", help="2 epochs on 64 maps, written under <runs_dir>_quicktest")
+    ap.add_argument("--eval-only", nargs="+", default=[], metavar="RUN_DIR", help="evaluate finished runs again")
+    ap.add_argument("--list", action="store_true", help="print the experiments and groups")
+    ap.add_argument("--summary", nargs="+", default=[], metavar="RUNS_DIR",
+                    help="table of the finished runs (mean and std over seeds), written to --summary-csv")
+    ap.add_argument("--summary-csv", default="results/summary.csv")
+    a = ap.parse_args()
 
-            avg_loss += (loss.item() * inputs.shape[0])
-            n_samples += inputs.shape[0]
+    if a.summary:
+        write_summary(a.summary, a.summary_csv)
+        return
+    if a.list:
+        for name, exp in EXPERIMENTS.items():
+            print(f"{name:30s} {exp}")
+        print("\ngroups:", {k: v for k, v in GROUPS.items()})
+        print("model sizes:", MODEL_SIZES)
+        return
+    overrides = parse_set(a.set)
+    if a.data_dir:
+        overrides["data_dir"] = a.data_dir
+    splits = Splits()
 
-    avg_loss = avg_loss / (n_samples + 1e-7)
+    for run_dir in map(Path, a.eval_only):
+        cfg = {**load_run_cfg(run_dir), **overrides}
+        hf = run_dir / "history.json"
+        evaluate_run(build_model(cfg).to(DEVICE), cfg, run_dir, splits, json.loads(hf.read_text()) if hf.exists() else [])
 
-    if avg_loss < best_val:
-        best_val = avg_loss
-        # save ckpt
-        torch.save(model.state_dict(), f'{RESULT_FOLDER}/{cfg.exp_name}_epoch{cfg.num_epochs}/{cfg.param_str}/model_{best_val:.5f}.pt')
-        print(f'[*] model saved to: {RESULT_FOLDER}/{cfg.exp_name}_epoch{cfg.num_epochs}/{cfg.param_str}/model_{best_val:.5f}.pt')
-        f_log.write(f'[*] model saved to: {RESULT_FOLDER}/{cfg.exp_name}_epoch{cfg.num_epochs}/{cfg.param_str}/model_{best_val:.5f}.pt')
-        f_log.write('\n')
+    names = list(a.exp) + [n for g in a.group for n in GROUPS[g]]
+    if not names and not a.eval_only:
+        ap.error("give --exp, --group, --eval-only or --list")
+    for name in names:
+        for seed in a.seeds:
+            cfg = make_cfg(name, {**overrides, "seed": seed, **(QUICK_TEST if a.quick_test else {})})
+            runs_dir = Path(cfg["runs_dir"] + ("_quicktest" if a.quick_test else ""))
+            run(cfg, runs_dir / f"{name}_s{seed}", splits)
 
-    model.train()
-    return avg_loss, best_val
-
-def load_config_module(module_name, class_name):
-        module = importlib.import_module(module_name)
-        config_class = getattr(module, class_name)
-        return config_class()
 
 if __name__ == "__main__":
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument('-d', '--data_root', type=str, help='Directory where data located.')
-    parser.add_argument('-n', '--network', type=str, help='Type of pmnet. pmnet_v1, pmnet_v3')
-    parser.add_argument('-c', '--config', type=str, help='Class name in config file.')
-    args = parser.parse_args()
-
-    print('start')
-    cfg = load_config_module(f'config.{args.config}', args.config)
-    print(cfg.get_train_parameters())
-    cfg.now = datetime.today().strftime("%Y%m%d%H%M") # YYYYmmddHHMM
-
-
-    cfg.param_str = f'{cfg.batch_size}_{cfg.lr}_{cfg.lr_decay}_{cfg.step}'
-    os.makedirs(TENSORBOARD_PREFIX, exist_ok=True)
-    os.makedirs(f'{RESULT_FOLDER}/{cfg.exp_name}_epoch{cfg.num_epochs}/{cfg.param_str}', exist_ok=True)
-
-    print('cfg.exp_name: ', cfg.exp_name)
-    print('cfg.now: ', cfg.now)
-    for k, v in cfg.get_train_parameters().items():
-      print(f'{k}: {v}')
-    print('RESULT_FOLDER: ', RESULT_FOLDER)
-    print('cfg.param_str: ', cfg.param_str)
-
-    # write config on the log file
-    f_log = open(f'{RESULT_FOLDER}/{cfg.exp_name}_epoch{cfg.num_epochs}/{cfg.param_str}/train.log', 'w')
-    f_log.write(f'Train started at {cfg.now}.\n')
-    for k, v in cfg.get_train_parameters().items():
-      f_log.write(f'{k}: {v}\n')
-
-
-    writer = SummaryWriter(log_dir=f'{TENSORBOARD_PREFIX}/{cfg.exp_name}_epoch{cfg.num_epochs}/{cfg.param_str}')
-
-    # Load dataset
-    if cfg.sampling == 'exclusive':
-        csv_file = os.path.join(args.data_root,'Data_coarse_train.csv')
-
-        data_train = None
-        if 'usc' in args.config.lower():
-            from data_loader.loader_USC import PMnet_usc
-            num_of_maps = 19016
-            ddf = pd.DataFrame(np.arange(1,num_of_maps))
-            ddf.to_csv(csv_file, index=False)
-            data_train = PMnet_usc(csv_file = csv_file, dir_dataset=args.data_root)
-        elif 'ucla' in args.config.lower():
-            from data_loader.loader_UCLA import PMnet_ucla
-            num_of_maps = 3776
-            ddf = pd.DataFrame(np.arange(1,num_of_maps))
-            ddf.to_csv(csv_file, index=False)
-            data_train = PMnet_ucla(csv_file = csv_file, dir_dataset=args.data_root)
-        elif 'boston' in args.config.lower():
-            from data_loader.loader_Boston import PMnet_boston
-            num_of_maps = 3143
-            ddf = pd.DataFrame(np.arange(1,num_of_maps))
-            ddf.to_csv(csv_file, index=False)
-            data_train = PMnet_boston(csv_file = csv_file, dir_dataset=args.data_root)
-
-        dataset_size = len(data_train)
-
-        train_size = int(dataset_size * cfg.train_ratio)
-        # validation_size = int(dataset_size * 0.1)
-        test_size = dataset_size - train_size
-        train_dataset, test_dataset = random_split(data_train, [train_size, test_size], generator=torch.Generator(device='cuda'))
-
-        train_loader =  DataLoader(train_dataset, batch_size=16, shuffle=True, num_workers=8, generator=torch.Generator(device='cuda'))
-        test_loader = DataLoader(test_dataset, batch_size=16, shuffle=True, num_workers=8, generator=torch.Generator(device='cuda'))
-    elif cfg.sampling == 'random':
-        pass
-
-    # Initialize PMNet and Load pre-trained weights if given.
-    if 'pmnet_v1' == args.network:
-        from network.pmnet_v1 import PMNet as Model
-        # init model 
-        model = Model(
-            n_blocks=[3, 3, 27, 3],
-            atrous_rates=[6, 12, 18],
-            multi_grids=[1, 2, 4],
-            output_stride=16,)
-
-        model.cuda()
-    elif 'pmnet_v3' == args.network:
-        from network.pmnet_v3 import PMNet as Model
-        # init model 
-        model = Model(
-            n_blocks=[3, 3, 27, 3],
-            atrous_rates=[6, 12, 18],
-            multi_grids=[1, 2, 4],
-            output_stride=8,)
-
-        model.cuda()
-    
-    # Load pre-trained weights if given
-    if hasattr(cfg, 'pre_trained_model'):
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        model.load_state_dict(torch.load(cfg.pre_trained_model))
-        model.to(device)
-
-    # Train.
-    # init optimizer and scheduler
-    optimizer = optim.Adam(model.parameters(), lr=cfg.lr)
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step, gamma=cfg.lr_decay)
-
-    best_val = train(model, train_loader, test_loader, optimizer, scheduler, writer, cfg=cfg)
-
-    print('[*] train ends... ')
-    print(f'[*] best val loss: {best_val}')
-
-    f_log.write(f'Train finished at {datetime.today().strftime("%Y%m%d%H%M")}.\n')
-    f_log.close()
+    main()
