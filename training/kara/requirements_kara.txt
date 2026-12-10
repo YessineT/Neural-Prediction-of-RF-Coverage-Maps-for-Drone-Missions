@@ -1,0 +1,10 @@
+# Python 3.10+ (tested with 3.11.9). Install PyTorch first with the CUDA build that matches the cluster
+# (https://pytorch.org/get-started/locally/); tested with torch 2.15.0 + CUDA 13.2.
+torch
+numpy>=2.0          # tested 2.4.6
+scipy               # tested 1.17.1
+scikit-image        # tested 0.26.0 (reflection / diffraction maps)
+pandas              # tested 3.1.1
+matplotlib          # tested 3.11.2 (imported by the notebook code, no figure is drawn)
+huggingface_hub     # tested 2.4.0 (dataset download)
+tqdm                # tested 4.70.1 (optional progress bars)

@@ -6,3 +6,6 @@ legacy/
 .ipynb_checkpoints/
 .claude
 dataset_card.md
+training/runs/
+scenes_city_*/
+dataset_*/
