@@ -1,0 +1,7 @@
+run,architecture,size,seed,parameters_M,epochs,best_epoch,train_time_min,peak_gpu_GB,test_MAE_dB,ood_MAE_dB,test_RMSE_per_map_dB,ood_RMSE_per_map_dB,test_RMSE_pooled_dB,ood_RMSE_pooled_dB,test_edge_RMSE_dB,ood_edge_RMSE_dB,ood_false_links,ood_coverage_error_-110
+pmnet_xlarge_s0,pmnet,xlarge,0,10.044,30,27,12.6,1.03,2.865,3.0993,4.8524,5.4517,5.4853,6.4543,6.8332,7.0635,0.0601,0.0577
+pmnet_xxlarge_s0,pmnet,xxlarge,0,15.086,30,27,12.5,1.14,2.8103,3.1971,4.8118,5.6727,5.4677,6.8986,6.7498,7.2131,0.102,0.0604
+rmt_xlarge_s0,rmt,xlarge,0,9.665,30,30,12.9,2.52,2.6887,2.9036,4.625,5.2219,5.2337,6.2016,6.5011,6.7801,0.0414,0.0532
+rmt_xxlarge_s0,rmt,xxlarge,0,14.616,30,30,12.5,2.68,2.6764,2.9082,4.5822,5.1841,5.1799,6.1629,6.4616,6.7497,0.0393,0.053
+unet_xlarge_s0,unet,xlarge,0,10.025,30,30,8.2,1.08,2.785,3.0153,4.818,5.3638,5.4726,6.3332,6.7185,7.0507,0.0377,0.0584
+unet_xxlarge_s0,unet,xxlarge,0,14.896,30,30,8.8,1.29,2.766,2.9885,4.7832,5.3138,5.4342,6.271,6.6778,7.0108,0.0353,0.0577

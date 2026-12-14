@@ -1,0 +1,2 @@
+run,architecture,size,seed,parameters_M,epochs,best_epoch,train_time_min,peak_gpu_GB,test_MAE_dB,ood_MAE_dB,test_RMSE_per_map_dB,ood_RMSE_per_map_dB,test_RMSE_pooled_dB,ood_RMSE_pooled_dB,test_edge_RMSE_dB,ood_edge_RMSE_dB,ood_false_links,ood_coverage_error_-110
+rmt_large_s0,rmt,large,0,8.241,60,60,22.6,2.0,2.6192,2.8267,4.5409,5.0899,5.155,6.0425,6.427,6.6561,0.03,0.0514

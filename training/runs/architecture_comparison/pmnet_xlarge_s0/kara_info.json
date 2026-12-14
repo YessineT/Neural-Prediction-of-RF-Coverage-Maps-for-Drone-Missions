@@ -1,0 +1,5 @@
+{
+  "peak_gpu_GB": 1.03,
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "wall_time_min": 12.8
+}
