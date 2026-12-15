@@ -434,6 +434,31 @@ def load_model(checkpoint=DEFAULT_CHECKPOINT, device=None):
     return model.to(device).eval()
 
 
+def reflection_diffraction_maps(heights, tx_position, altitude, normalized=True, device="cpu"):
+    """Reflection and diffraction input maps of a 128 m x 128 m tile, exactly as the model was trained with.
+
+    heights      (128, 128) array, surface height in m, cell [i, j] at x = j - 63.5, y = i - 63.5.
+    tx_position  (x, y, z) in m, or an (N, 3) array of N transmitters.
+    altitude     drone altitude in m: one number, or N numbers.
+    normalized   True (default): float32 maps ready to feed the model, the 9th and 10th input channels
+                 (reflection = count / 3, diffraction = value / 255, both in [0, 1]).
+                 False: the stored form, reflection uint8 0..3 (walls giving a one-bounce path, 3 = 3 or more),
+                 diffraction uint8 0..255 (255 x (1 - bend / 90 deg) of the straightest path around a building corner).
+
+    Returns (reflection, diffraction), each (128, 128), or (N, 128, 128) for N transmitters."""
+    h = _check_heights(heights)
+    tx = np.asarray(tx_position, dtype=np.float32)
+    single = tx.ndim == 1
+    tx = tx.reshape(-1, 3)
+    alt = np.broadcast_to(np.asarray(altitude, dtype=np.float32).reshape(-1), (len(tx),))
+    walls, corners = walls_of_town(h), corners_of_town(h)          # once per tile
+    refl = np.stack([reflection_one(h, walls, *map(float, t), float(a), device=device) for t, a in zip(tx, alt)])
+    diff = np.stack([diffraction_one(h, corners, *map(float, t), float(a), device=device) for t, a in zip(tx, alt)])
+    if normalized:
+        refl, diff = refl.astype(np.float32) / 3, diff.astype(np.float32) / 255
+    return (refl[0], diff[0]) if single else (refl, diff)
+
+
 _MODEL_CACHE = {}
 
 

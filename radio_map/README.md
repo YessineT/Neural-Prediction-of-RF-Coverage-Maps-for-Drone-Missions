@@ -16,6 +16,22 @@ maps = predict_radio_map(heights, tx_list, 15.0, model=model)               # tx
 Full example (also draws a figure): `python radio_map/example.py`, or `python radio_map/example.py --npz test.npz --map 0`
 to compare with ray tracing on a dataset tile.
 
+## Only the reflection and diffraction maps
+
+If you build the other inputs and run the model yourself, this gives just the two maps:
+
+```python
+from radio_map import reflection_diffraction_maps
+
+refl, diff = reflection_diffraction_maps(heights, (x, y, z), 15.0)          # (128, 128) each, float32 in [0, 1]
+refl, diff = reflection_diffraction_maps(heights, tx_list, 15.0)            # tx_list (N, 3) -> (N, 128, 128) each
+```
+
+They are already normalised as the model expects: channel 9 (reflection = number of walls giving a one-bounce path,
+0..3, divided by 3) and channel 10 (diffraction = 1 − bend / 90° of the straightest path around a building corner,
+stored as 0..255 and divided by 255). `normalized=False` returns the raw uint8 values. Same frame and units as below.
+The full channel order and normalisation of all 10 inputs is in `make_inputs` in `radio_map.py`. They need no GPU.
+
 ## Inputs and output
 
 | | |
