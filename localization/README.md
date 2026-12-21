@@ -24,7 +24,7 @@ CSI of the whole ground grid (2 m spacing, free ground only, 1.5 m above ground,
 128 m scene). Settings: 2.4 GHz, 50 MHz bandwidth (6 m per tap), taps -4..59 with absolute delays (the tap index
 keeps the time of flight), max depth 5, specular reflections and diffraction, no diffuse scattering
 (`--diffuse` turns it on, much slower). Each drone array lies flat under the drone, half wavelength spacing,
-isotropic V-pol elements.
+isotropic dual-polarised (VH) elements, so 2 ports per element.
 
 Output `csi_dataset/<scene>.npz`: `csi (N, B, M, T)` complex, `positions (N, 3)`, `drone_pos (B, 3)`,
 `los (N, B)`, `path_gain_db (N, B)`, `num_paths (N, B)`, `heights (128, 128)`, `scene_name`, `scene_hash`, `config`.
@@ -66,3 +66,33 @@ ADP changes much faster per metre close to a drone than far from it, so the geod
 proportional to the real ones. This is what the tutorial's time fusion corrects on real data; here the next
 things to try are a delay (time of flight) aware dissimilarity, random-walk trajectories with time stamps, or a few
 labelled anchor points (semi-supervised).
+
+## 3. kNN fingerprinting baseline (Level 1)
+
+```
+python knn_baseline.py csi_dataset/blocks_0000.npz
+python knn_baseline.py csi_dataset/blocks_0000.npz --snr 20 --k 1 3 5 10
+```
+
+Train / test split by area (stored as `split` in the npz, `make_csi_dataset.spatial_split`): 32 m blocks, 3 held-out
+test blocks (ids 0, 2, 11, seed 2026), training spots within 4 m of the test area are "gap" (used for neither).
+blocks_0000: 2557 train / 113 gap / 625 test. Results in `results/knn_blocks_0000/` (results.json, results.csv, cdf.png).
+
+| Feature | Timing | Median error | Mean error |
+|---|---|---|---|
+| angle-delay power (ADP) | absolute delays | 12 m | 25 m |
+| angle-delay power (ADP) | relative (first arrival aligned) | 16 m | 18.6 m |
+| magnitude only | either | ~65-70 m | worse than guessing the centre (60 m) |
+
+20 dB SNR changes almost nothing. Floor (nearest training spot) is 11 m mean; a random split would give an
+inflated 7.8 m mean.
+
+## Data
+
+Current dataset (regenerated 14 Dec 2026): dual-polarised VH 4 x 4 drone array (32 ports) at (0, 0, 45),
+1e7 rays, path buffer 4e6 with batches of 250 receivers (Sionna silently drops paths when the buffer overflows),
+absolute arrival times kept, area split. `blocks_0000.npz`: csi (3295, 1, 32, 64), 89% LOS, about 5 min on a 2 GB GPU.
+
+The `.npz` files are not in git (51 MB per scene). To rebuild: download the scene `blocks_0000` from the HF dataset
+`TYessine/airwise-rf-coverage-maps` (`scenes/blocks_0000/`) into `dataset-generation/1st batch/scenes_city/`, then
+`python make_csi_dataset.py --names blocks_0000`.

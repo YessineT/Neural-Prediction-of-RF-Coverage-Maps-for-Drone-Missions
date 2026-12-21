@@ -1,2 +1,5 @@
-csi_dataset/
-results/
+# generated CSI data is too big for git (blocks_0000.npz = 51 MB): see "Data" in README.md
+csi_dataset/*.npz
+csi_dataset/*old_v1*
+results/*
+!results/knn_blocks_0000/

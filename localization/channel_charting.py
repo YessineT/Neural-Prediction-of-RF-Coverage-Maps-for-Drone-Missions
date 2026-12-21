@@ -60,6 +60,7 @@ def load_csi(path, arrays=None, taps=None, snr_db=None, tx_dbm=None, min_gain_db
         csi, los, gain = csi[:, arrays], los[:, arrays], gain[:, arrays]
     keep = gain.max(1) >= min_gain_db
     csi, los, pos = csi[keep], los[keep], d["positions"][keep, :2]
+    split = d["split"][keep] if "split" in d.files else np.full(len(pos), "train")   # area split (make_csi_dataset)
     power = (np.abs(csi) ** 2).sum((1, 2))                     # (N, T)
     if taps is None:
         peak = power.argmax(1)
@@ -81,7 +82,7 @@ def load_csi(path, arrays=None, taps=None, snr_db=None, tx_dbm=None, min_gain_db
         csi = csi + sigma * (rng.standard_normal(csi.shape) + 1j * rng.standard_normal(csi.shape))
     return dict(csi=csi.astype(np.complex64), pos=pos.astype(np.float64), los=los.any(1),
                 drone_pos=d["drone_pos"], heights=d["heights"], tap_window=(start, stop),
-                scene=str(d["scene_name"]), n_dropped=int((~keep).sum()))
+                scene=str(d["scene_name"]), n_dropped=int((~keep).sum()), split=split)
 
 
 # ---------------------------------------------------------------- dissimilarities
