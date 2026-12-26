@@ -1,0 +1,35 @@
+# CNN on the angle-delay power image, absolute delays (tap index = time of flight, needs a synced clock)
+data:
+  file: csi_dataset/blocks_0000.npz   # relative to localization/
+  timing: abs                         # abs | rel
+  rel_taps: 20                        # rel only: taps kept after alignment (20 taps = 120 m of path)
+  rel_lead: 3                         # rel only: tap the first arrival is moved to
+  val: {blocks: 2, gap: 4.0, seed: 0} # training blocks held out to pick the epoch
+
+features:
+  floor_db: 40       # log ADP relative to the sample's strongest bin, clipped 40 dB below it
+  pol_sum: false     # false: the two polarisations are two input channels; true: powers summed (as kNN)
+
+model:
+  channels: [32, 64, 128]
+  k_angle: 3
+  k_delay: 5
+  pool_every: 1
+  hidden: 256
+  dropout: 0.3
+
+augment:             # white noise on the complex CSI before the FFT, SNR uniform in [snr_min, snr_max]
+  noise_prob: 0.5
+  snr_min: 10
+  snr_max: 40
+
+train:
+  epochs: 120
+  batch: 64
+  lr: 1.0e-3
+  weight_decay: 1.0e-2
+  seeds: [0, 1, 2]
+
+eval:
+  snr: [null, 20]    # test noise free and at 20 dB SNR (same rule as knn_baseline.py)
+  noise_seed: 0

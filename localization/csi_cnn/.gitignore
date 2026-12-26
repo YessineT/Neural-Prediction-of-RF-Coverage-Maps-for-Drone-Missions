@@ -1,0 +1,3 @@
+# outputs of train.py / analyse.py / visualise.py / maps_summary.py: kept locally, not in git
+runs/
+results/
