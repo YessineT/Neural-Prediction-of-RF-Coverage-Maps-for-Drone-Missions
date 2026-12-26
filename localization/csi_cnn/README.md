@@ -49,3 +49,8 @@ python maps_summary.py blocks_0000 blocks_0001 grid_0000 downtown_0000 downtown_
 | `maps_summary.py` | per-map table, mean ± std across maps, figures in `results/maps/` |
 
 `runs/` and `results/` are outputs and are not in git.
+
+Config variants (relative timing): `adp_rel_power.yaml` adds the received power (dB, standardised on the training
+spots) as an input to the head; `adp_rel_reg.yaml` adds a 16-channel 1x1x1 bottleneck before the head, dropout 0.5,
+weight decay 5e-2 and noise on 80 % of each batch; `adp_rel_power_reg.yaml` has both. Compare a variant with the
+original runs with `python maps_summary.py <maps> --variant adp_rel_power_reg --out maps_improved`.
