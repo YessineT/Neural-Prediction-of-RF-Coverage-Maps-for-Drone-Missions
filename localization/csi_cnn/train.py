@@ -69,7 +69,9 @@ class Runner:
         cfg, d, dev = self.cfg, self.d, self.dev
         tc, mc, ac = cfg["train"], cfg["model"], cfg["augment"]
         torch.manual_seed(seed); np.random.seed(seed)
-        fit, val, test = np.where(d.fit)[0], np.where(d.val)[0], np.where(d.test)[0]
+        fit, val = np.where(d.fit)[0], np.where(d.val)[0]
+        ev = getattr(self, "eval_data", d)
+        test = np.where(ev.test)[0]
         csi = torch.from_numpy(d.csi).to(dev)
         tgt = torch.from_numpy(d.pos / self.half).to(dev)
         c = 1 if self.pol_sum else d.csi.shape[1] // (d.rows * d.cols)
@@ -115,7 +117,7 @@ class Runner:
         preds = {}
         for snr in cfg["eval"]["snr"]:
             key = "none" if snr is None else f"{float(snr):g}"
-            preds[key] = self.predict(model, d.noisy(snr, cfg["eval"]["noise_seed"]), test)
+            preds[key] = self.predict(model, ev.noisy(snr, cfg["eval"]["noise_seed"]), test)
         np.savez(out / "pred.npz", idx=test, **{f"snr_{k}": v for k, v in preds.items()})
         print(f"  seed {seed}: best epoch {best_ep}, val mean {best:.2f} m, {time.time() - t0:.0f} s", flush=True)
         return preds, best_ep, float(best), time.time() - t0
@@ -128,6 +130,9 @@ def main():
     ap.add_argument("--epochs", type=int)
     ap.add_argument("--name")
     ap.add_argument("--file", help="dataset, relative to localization/ (overrides data.file of the config)")
+    ap.add_argument("--eval-file", help="dataset whose test spots are used for the final numbers (e.g. the 2 m grid "
+                    "of the same map, to compare a denser training grid on identical test spots)")
+    ap.add_argument("--resume", action="store_true", help="reuse seeds that already have pred.npz in the run folder")
     args = ap.parse_args()
     cfg = yaml.safe_load(Path(args.config).read_text())
     if args.seeds is not None:
@@ -143,20 +148,37 @@ def main():
           f"test {data.test.sum()}; taps {data.start}..{data.stop}, timing {cfg['data']['timing']}, device {dev}")
     run = Runner(cfg, data, dev)
     out = HERE / "runs" / name
-    test = np.where(data.test)[0]
-    los = data.los[test]
+    ev = data
+    if args.eval_file:   # same tap window as the training data
+        ecfg = copy.deepcopy(cfg); ecfg["data"]["file"] = args.eval_file
+        ev = CSIData(ecfg)
+        assert ev.scene == data.scene
+        ev.start, ev.stop = data.start, data.stop
+        ev.csi = ev.window(ev.csi_raw)
+        print(f"evaluating on the test spots of {args.eval_file}: {ev.test.sum()}")
+    run.eval_data = ev
+    test = np.where(ev.test)[0]
+    los = ev.los[test]
     seeds, all_preds = {}, []
     for s in cfg["train"]["seeds"]:
-        preds, ep, vbest, secs = run.train_seed(s, out / f"seed{s}")
+        sd = out / f"seed{s}"
+        if args.resume and (sd / "pred.npz").exists():
+            z, ck = np.load(sd / "pred.npz"), torch.load(sd / "model.pt", weights_only=False)
+            preds = {k[4:]: z[k] for k in z.files if k.startswith("snr_")}
+            h = np.loadtxt(sd / "history.csv", delimiter=",", skiprows=1)
+            ep, vbest, secs = ck["epoch"], float(h[ck["epoch"] - 1, 2]), 0.0
+            print(f"  seed {s}: reused from {sd}")
+        else:
+            preds, ep, vbest, secs = run.train_seed(s, sd)
         all_preds.append(preds)
         seeds[s] = dict(best_epoch=ep, val_mean=vbest, seconds=secs,
-                        test={k: metrics(np.linalg.norm(p - data.pos[test], axis=1), los) for k, p in preds.items()})
+                        test={k: metrics(np.linalg.norm(p - ev.pos[test], axis=1), los) for k, p in preds.items()})
     ens = {k: np.mean([p[k] for p in all_preds], 0) for k in all_preds[0]}
     np.savez(out / "pred_ensemble.npz", idx=test, **{f"snr_{k}": v for k, v in ens.items()})
     res = dict(name=name, config=cfg, scene=data.scene, taps=[data.start, data.stop],
-               n_fit=int(data.fit.sum()), n_val=int(data.val.sum()), n_test=int(data.test.sum()),
+               n_fit=int(data.fit.sum()), n_val=int(data.val.sum()), n_test=int(len(test)), eval_file=args.eval_file,
                val_blocks=data.val_blocks.tolist(), seeds=seeds,
-               ensemble={k: metrics(np.linalg.norm(p - data.pos[test], axis=1), los) for k, p in ens.items()})
+               ensemble={k: metrics(np.linalg.norm(p - ev.pos[test], axis=1), los) for k, p in ens.items()})
     (out / "metrics.json").write_text(json.dumps(res, indent=1))
     for k, m in res["ensemble"].items():
         print(f"ensemble of {len(all_preds)} seeds, snr={k}: median {m['all']['median']:.1f} m, mean {m['all']['mean']:.1f} m, "
