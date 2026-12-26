@@ -38,8 +38,15 @@ def stats(e):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("scenes", nargs="+")
+    ap.add_argument("--variant", help="also show the CNN runs runs/<scene>_<variant> (e.g. adp_rel_power_reg)")
+    ap.add_argument("--out", default="maps", help="folder under results/")
     args = ap.parse_args()
-    out = HERE / "results" / "maps"
+    global KEYS
+    if args.variant:
+        k = "CNN var"
+        KEYS = [k] + KEYS
+        COL[k], LS[k], NAME[k] = "#6a4ce2", "-", f"CNN {args.variant.replace('adp_', '')}"
+    out = HERE / "results" / args.out
     out.mkdir(parents=True, exist_ok=True)
 
     maps = {}
@@ -54,6 +61,10 @@ def main():
             assert (z["idx"] == test).all(), s
             pred[f"CNN {t}"] = z["snr_none"]
             pred[f"kNN {t}"] = knn_errors(d, None, t)
+        if args.variant:
+            z = np.load(HERE / "runs" / f"{s}_{args.variant}" / "pred_ensemble.npz")
+            assert (z["idx"] == test).all(), s
+            pred["CNN var"] = z["snr_none"]
         P = pos[test]
         los = d["los"][:, 0][test]
         maps[s] = dict(d=d, pos=pos, tr=d["split"] == "train", P=P, los=los, pred=pred,
@@ -88,6 +99,9 @@ def main():
     wins = {t: sum(res[s][f'CNN {t}']['all']['median'] < res[s][f'kNN {t}']['all']['median'] for s in maps) for t in ["abs", "rel"]}
     lines += ["", f"CNN median below kNN median on {wins['abs']}/{len(maps)} maps (absolute timing) and "
               f"{wins['rel']}/{len(maps)} maps (relative timing)."]
+    if args.variant:
+        vw = sum(res[s]["CNN var"]["all"]["median"] < res[s]["CNN rel"]["all"]["median"] for s in maps)
+        lines.append(f"{NAME['CNN var']} median below the original CNN (relative timing) on {vw}/{len(maps)} maps.")
     (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (out / "summary.json").write_text(json.dumps(dict(per_map=res, across_maps=agg, wins=wins), indent=1))
     print("\n".join(lines))
@@ -95,11 +109,11 @@ def main():
     # per-map grouped medians, all / LOS / blocked
     names = list(maps)
     fig, axs = plt.subplots(1, 3, figsize=(17, 5), dpi=150, sharey=True)
-    w = 0.2
+    w = 0.8 / len(KEYS)
     for ax, part in zip(axs, ["all", "los", "blocked"]):
         for i, k in enumerate(KEYS):
             vals = [res[s][k][part]["median"] if res[s][k][part] else np.nan for s in names]
-            x = np.arange(len(names)) + (i - 1.5) * w
+            x = np.arange(len(names)) + (i - (len(KEYS) - 1) / 2) * w
             ax.bar(x, vals, w * 0.9, color=COL[k], hatch="///" if k.startswith("kNN") else None, edgecolor="white",
                    label=NAME[k])
         ax.set_xticks(np.arange(len(names)), [f"{s}\n{maps[s]['los'].mean():.0%} LOS" for s in names], fontsize=7,
@@ -125,7 +139,7 @@ def main():
     fig.tight_layout(); fig.savefig(out / "cdf_pooled.png", bbox_inches="tight"); plt.close(fig)
 
     # error maps: one row per map, CNN rel | CNN abs | kNN abs
-    cols = ["CNN rel", "CNN abs", "kNN abs"]
+    cols = (["CNN var"] if args.variant else []) + ["CNN rel", "kNN abs"] if args.variant else ["CNN rel", "CNN abs", "kNN abs"]
     fig, axs = plt.subplots(len(names), 3, figsize=(15, 5 * len(names)), dpi=110, layout="constrained", squeeze=False)
     for r, s in enumerate(names):
         m = maps[s]

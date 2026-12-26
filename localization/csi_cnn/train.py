@@ -39,9 +39,22 @@ class Runner:
         f = cfg["features"]
         self.floor, self.pol_sum = float(f["floor_db"]), bool(f["pol_sum"])
         self.half = data.half
+        self.use_power = bool(f.get("power", False))
+        if self.use_power:   # received power in dB, standardised on the fit spots (clean CSI)
+            p = self.power_db(torch.from_numpy(data.csi[data.fit]))
+            self.p_mu, self.p_sd = float(p.mean()), float(p.std())
+
+    @staticmethod
+    def power_db(csi):
+        return 10 * torch.log10((csi.real ** 2 + csi.imag ** 2).sum((1, 2)) + 1e-30)
 
     def images(self, csi):
         return adp_images(csi, self.d.rows, self.d.cols, self.floor, self.pol_sum)
+
+    def run(self, model, csi):
+        """Model output for a CSI batch: the ADP image, plus the received power when features.power is on."""
+        extra = ((self.power_db(csi) - self.p_mu) / self.p_sd)[:, None] if self.use_power else None
+        return model(self.images(csi), extra)
 
     @torch.no_grad()
     def predict(self, model, csi_np, idx, bs=512):
@@ -49,7 +62,7 @@ class Runner:
         out = []
         for s in range(0, len(idx), bs):
             c = torch.from_numpy(csi_np[idx[s:s + bs]]).to(self.dev)
-            out.append(model(self.images(c)).cpu().numpy())
+            out.append(self.run(model, c).cpu().numpy())
         return np.concatenate(out) * self.half
 
     def train_seed(self, seed, out):
@@ -61,7 +74,8 @@ class Runner:
         tgt = torch.from_numpy(d.pos / self.half).to(dev)
         c = 1 if self.pol_sum else d.csi.shape[1] // (d.rows * d.cols)
         model = ADPNet(c, d.rows, d.cols, d.csi.shape[-1], tuple(mc["channels"]), mc["k_angle"], mc["k_delay"],
-                       mc["pool_every"], mc["hidden"], mc["dropout"]).to(dev)
+                       mc["pool_every"], mc["hidden"], mc["dropout"], mc.get("head_channels", 0),
+                       1 if self.use_power else 0).to(dev)
         opt = torch.optim.AdamW(model.parameters(), lr=tc["lr"], weight_decay=tc["weight_decay"])
         steps = tc["epochs"] * int(np.ceil(len(fit) / tc["batch"]))
         sched = torch.optim.lr_scheduler.OneCycleLR(opt, tc["lr"], total_steps=steps, pct_start=0.1)
@@ -80,7 +94,7 @@ class Runner:
                     keep = torch.rand(len(b), device=dev) >= ac["noise_prob"]
                     snr[keep] = 300.0                                         # effectively no noise
                     x = torch_noise(x, snr)
-                pred = model(self.images(x))
+                pred = self.run(model, x)
                 loss = torch.linalg.norm(pred - tgt[b], dim=1).mean()         # mean distance (normalised units)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
