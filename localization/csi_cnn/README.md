@@ -47,6 +47,7 @@ python maps_summary.py blocks_0000 blocks_0001 grid_0000 downtown_0000 downtown_
 | `visualise.py` | error maps, true -> predicted lines, box plots, improvement map, error vs distance, CDFs |
 | `run_maps.sh` | dataset + kNN + CNN for each named map |
 | `maps_summary.py` | per-map table, mean ± std across maps, figures in `results/maps/` |
+| `run_1m.sh` | denser training grid test: a 1 m dataset of a map, trained with `adp_rel_power_reg.yaml` and scored on the 2 m dataset's test spots |
 
 `runs/` and `results/` are outputs and are not in git.
 
@@ -54,3 +55,18 @@ Config variants (relative timing): `adp_rel_power.yaml` adds the received power 
 spots) as an input to the head; `adp_rel_reg.yaml` adds a 16-channel 1x1x1 bottleneck before the head, dropout 0.5,
 weight decay 5e-2 and noise on 80 % of each batch; `adp_rel_power_reg.yaml` has both. Compare a variant with the
 original runs with `python maps_summary.py <maps> --variant adp_rel_power_reg --out maps_improved`.
+
+Two `train.py` options:
+
+* `--eval-file <npz>` scores the model on another dataset's test spots (same scene, checked), using the training
+  set's tap window. `run_1m.sh` uses it so that a model trained on the 1 m grid is scored on exactly the same test
+  spots as the 2 m models (both grids use the same test blocks).
+* `--resume` keeps the seeds that already finished (`pred.npz`, `model.pt` and `history.csv` present) and trains
+  only the missing ones, so an interrupted run can be restarted with the same command.
+
+```
+bash run_1m.sh grid_0000      # 1 m dataset in ../csi_dataset/1m/, then 3 seeds; log in runs/run_1m_log.txt
+```
+
+The 1 m grid has 4 times more spots, so ray tracing takes much longer than at 2 m (hours rather than minutes per
+map on a laptop CPU).
