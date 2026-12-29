@@ -271,13 +271,13 @@ class Trainer:
         print(f"  seed {seed}: best epoch {best_ep}, val {best:.2f} m, {time.time() - t0:.0f} s", flush=True)
 
 
-def run(cfg, scene, name, resume=True):
+def run(cfg, scene, name, resume=True, trainer=None):
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data = L2Data(cfg, scene)
     print(f"{name} on {scene}: drones " + ", ".join(f"{(data.drone_split == s).sum()} {s}" for s in
           ("train", "val", "test")) + "; samples " + ", ".join(f"{k} {v.sum()}" for k, v in data.sets.items()) +
           f"; {dev}", flush=True)
-    tr = Trainer(cfg, data, dev)
+    tr = (trainer or Trainer)(cfg, data, dev)
     out = HERE / "runs" / scene / name
     out.mkdir(parents=True, exist_ok=True)
     f = out / "config.json"
@@ -313,7 +313,7 @@ def run(cfg, scene, name, resume=True):
     return res
 
 
-def cli(doc, configs):
+def cli(doc, configs, trainer=None):
     import argparse
     ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("scene")
@@ -330,4 +330,4 @@ def cli(doc, configs):
     if a.epochs:
         cfg["train"]["epochs"] = a.epochs
     cfg["data"]["max_drones"] = a.max_drones
-    run(cfg, a.scene, a.name or a.config, resume=not a.restart)
+    run(cfg, a.scene, a.name or a.config, resume=not a.restart, trainer=trainer)

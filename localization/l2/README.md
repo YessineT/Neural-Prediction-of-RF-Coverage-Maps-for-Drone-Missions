@@ -6,11 +6,13 @@ known map. Level 1 (`../csi_cnn/`) had one fixed drone position.
 | Script | What it does | Python |
 |---|---|---|
 | `train.py`, `core.py` | the training (configs in `train.py`; data, model and scores in `core.py`) | CUDA PyTorch |
+| `train_map.py`, `ground_map.py` | the improved training: places the signal on the ground map before the CNN | CUDA PyTorch |
 | `straight_path.py` | reference without learning: assumes the signal came straight from the user | repo `.venv` |
 | `make_dataset.py` | ray traces the CSI for many drone positions on one map, one file per position, resumable | repo `.venv` (sionna-rt) |
 
 ```
 python make_dataset.py canyon_0000            # 20 drone positions
+python train_map.py canyon_0000               # improved network
 python train.py canyon_0000                   # grid head
 python train.py canyon_0000 --config l1_style
 ```
@@ -35,3 +37,12 @@ one drone position can be used at another.
 
 `--config l1_style` is the Level 1 network with the drone position added, which directly outputs the offset from the
 drone, without candidates.
+
+### Improved network (`train_map.py`)
+
+The delay and the direction of a direct path are known for every spot once the drone position is known, so they do not
+have to be learnt. For every 3 m square of the ground, `ground_map.py` collects the power that arrives with the delay
+and direction expected from that square. This gives an image of the ground: with line of sight the user is the bright
+square, and when the direct path is blocked the reflections appear as bright squares elsewhere. A small U-Net reads the
+image together with the building heights and the drone position, and scores the squares of free ground. It needs
+absolute timing (drone and user clocks synchronised).
