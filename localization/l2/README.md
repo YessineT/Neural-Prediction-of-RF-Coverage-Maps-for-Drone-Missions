@@ -6,6 +6,7 @@ known map. Level 1 (`../csi_cnn/`) had one fixed drone position.
 | Script | What it does | Python |
 |---|---|---|
 | `train.py`, `core.py` | the training (configs in `train.py`; data, model and scores in `core.py`) | CUDA PyTorch |
+| `straight_path.py` | reference without learning: assumes the signal came straight from the user | repo `.venv` |
 | `make_dataset.py` | ray traces the CSI for many drone positions on one map, one file per position, resumable | repo `.venv` (sionna-rt) |
 
 ```
