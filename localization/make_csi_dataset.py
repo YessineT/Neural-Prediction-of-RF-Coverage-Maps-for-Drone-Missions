@@ -161,7 +161,9 @@ def trace_scene(scene_dir, args):
         los[start:stop] = (valid & (inter[0] == 0)).any(-1)
         for k in range(start, stop):
             scene.remove(f"g{k}")
+        del paths, a_re, a_im     # otherwise this batch's paths stay on the GPU while the next one is solved
         dr.sync_thread()
+        dr.flush_malloc_cache()   # keep freed memory from piling up: spilling out of a 2 GB card is ~10x slower
         print(f"  {name}: {stop}/{len(pos)} positions, {time.perf_counter() - t0:.1f} s", flush=True)
 
     with np.load(scene_dir / "height_map.npz") as f:

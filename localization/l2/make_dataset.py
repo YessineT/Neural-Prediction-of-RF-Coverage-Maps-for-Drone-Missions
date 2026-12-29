@@ -73,7 +73,9 @@ def main():
     ap.add_argument("--margin", type=float, default=6.0, help="min distance of a drone to the map border, m")
     ap.add_argument("--clearance", type=float, default=5.0, help="min height above the surface below, m")
     ap.add_argument("--seed", type=int, default=2026)
-    ap.add_argument("--batch", type=int, default=250)
+    ap.add_argument("--batch", type=int, default=250,
+                    help="receivers per PathSolver call, as in Level 1. Keep it the same for a whole dataset: with a "
+                         "smaller batch Sionna keeps a few more weak paths (some spots change by up to 1 dB)")
     a = ap.parse_args()
 
     # Level 1 defaults for everything about the ray tracing
