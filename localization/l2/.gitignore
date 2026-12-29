@@ -1,0 +1,5 @@
+# generated data, model outputs and weights: kept locally, not in git
+data/
+runs/
+results/
+checkpoints/
